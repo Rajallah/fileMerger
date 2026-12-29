@@ -1,41 +1,274 @@
+<div align="center">
+
 # fileMerger
 
-A fault-tolerant, zero-required-dependency Python CLI that recursively scans a directory, extracts content from code, data, notebooks, and office documents, and compiles everything into clean, LLM-ready Markdown.
+**Compile codebases, notebooks, office docs, and messy data exports into clean, LLM-ready Markdown.**
 
-Built for feeding codebases, study packs, or mixed-format exports into Gemini, Claude, or local RAG pipelines without crashing on weird encodings, ragged CSVs, missing libraries, or massive files.
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Core Dependencies: Zero](https://img.shields.io/badge/core%20dependencies-zero-2ea44f)](#installation)
+[![Release](https://img.shields.io/badge/version-2.0.0-blue)](https://github.com/Rajallah/fileMerger/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
 
----
+[Quick Start](#quick-start) · [Recipes](#recipes) · [Supported Formats](#supported-formats) · [CLI Reference](#cli-reference) · [Under the Hood](#under-the-hood) · [Sample Output](#sample-output)
 
-## Highlights
-
-- **Zero required dependencies:** Works immediately on Python 3.9+ for 45+ code/text extensions, JSON/JSONL, CSV/TSV, and Jupyter `.ipynb` notebooks. Optional parsers (`pypdf`, `python-docx`, `python-pptx`, `openpyxl`, `tqdm`, `markitdown`) load lazily on demand.
-- **Fault-tolerant streaming CSV/TSV parser:** Auto-detects encodings, delimiters, `sep=` directives, metadata preamble lines (e.g., Samsung Health exports), and trailing commas without loading huge files into RAM.
-- **LLM-optimized output:** Includes an ASCII directory tree, compact non-padded Markdown tables (50–80% smaller), optional raw CSV blocks, empty-column stripping, token estimates, and automatic multi-part splitting (`--split-mb`).
-- **Constant-memory execution:** Streams sections to temporary files on disk and uses SHA-256 hashes for deduplication.
-- **Rich Office parsing:** Extracts Word headings and tables in document order, PowerPoint tables/grouped shapes/speaker notes, encrypted/scanned PDF notices, and streaming Excel workbooks.
+</div>
 
 ---
 
-## Supported Formats
+`fileMerger` is a single-file, fault-tolerant Python CLI that recursively walks a directory, extracts text and structure from mixed file types, removes redundant noise, and compiles everything into one (or size-split) searchable Markdown document.
 
-| Category | Extensions | Dependencies |
-|---|---|---|
-| **Plain text & docs** | `.txt`, `.md`, `.rst`, `.org`, `.log` | None (stdlib) |
-| **Source code & config** | `.py`, `.js`, `.ts`, `.tsx`, `.jsx`, `.java`, `.c`, `.cpp`, `.h`, `.cs`, `.go`, `.rs`, `.rb`, `.php`, `.swift`, `.kt`, `.sql`, `.sh`, `.ps1`, `.yaml`, `.yml`, `.toml`, `.xml`, `.html`, `.css`, `Dockerfile`, `Makefile`, + more | None (stdlib) |
-| **Data & notebooks** | `.json`, `.jsonl`, `.ndjson`, `.csv`, `.tsv`, `.ipynb` | None (stdlib) |
-| **Spreadsheets** | `.xlsx`, `.xlsm` | `openpyxl` (optional) |
-| **PDF** | `.pdf` | `pypdf` (optional) |
-| **Word** | `.docx` | `python-docx` (optional) |
-| **PowerPoint** | `.pptx` | `python-pptx` (optional) |
-| **Extended (`--markitdown`)** | `.xls`, `.epub`, `.msg`, `.rtf`, `.odt`, `.ods`, `.odp` | `markitdown` (optional) |
+Built for dropping entire repositories, course packs, or multi-format exports into **Claude, Gemini, ChatGPT, or local RAG pipelines**—without crashing on broken CSVs, legacy encodings, missing packages, or 500 MB sensor dumps.
+
+## Why `fileMerger`?
+
+* **Zero required dependencies.** Runs immediately on Python 3.9+ for 60+ code/config formats, plain text, JSON/JSONL, CSV/TSV, and Jupyter notebooks (`.ipynb`). Office and PDF parsers load lazily—if a package isn't installed, the script skips only that format and prints the exact `pip install` command at the end.
+* **Survives real-world CSVs.** Standard parsers choke on metadata banners, trailing commas (such as Samsung Health exports), Excel `sep=` headers, semicolon delimiters, and non-UTF-8 encodings. `fileMerger` streams and normalizes them automatically without loading giant files into RAM.
+* **Engineered for LLM context windows.** Ships with compact non-padded Markdown tables (50–80% smaller than padded tables), raw CSV block output, empty-column stripping, JSON minification, approximate token counts, per-file size caps, and automatic multi-part splitting (`--split-mb`).
+* **Constant-memory streaming.** Writes sections to temporary buffers on disk and tracks duplicates via SHA-256 digests rather than holding gigabytes of text in memory.
+* **Rich document extraction.** Preserves Word heading hierarchy and tables in document order, extracts PowerPoint tables, grouped shapes, and speaker notes, flags encrypted or scanned PDFs, and optionally includes Jupyter cell outputs.
 
 ---
 
-## Installation
+## Quick Start
+
+### 1. Clone and run (no `pip install` required)
 
 ```bash
 git clone [https://github.com/Rajallah/fileMerger.git](https://github.com/Rajallah/fileMerger.git)
 cd fileMerger
 
-# Optional: install parsers for PDF, Word, PowerPoint, Excel, and progress bars
+# Merge the current folder into merged.md
+python fileMerger.py
+```
+
+### 2. Optional parsers (PDF, Word, PowerPoint, Excel, progress bars)
+
+Install everything in `requirements.txt`, or cherry-pick only the formats you need:
+
+```bash
+# All optional parsers
 pip install -r requirements.txt
+
+# Or install selectively
+pip install pypdf python-docx python-pptx openpyxl tqdm
+
+# Optional: enable Microsoft MarkItDown fallback (--markitdown)
+pip install markitdown
+```
+
+---
+
+## Recipes
+
+### Pack a codebase for Claude or Gemini
+Respects `.gitignore`, prunes build/dependency folders automatically, and includes an ASCII directory tree at the top:
+
+```bash
+python fileMerger.py -d ./my-project -o codebase.md --respect-gitignore
+```
+
+### Tame large, messy data exports (e.g., Samsung Health, analytics dumps)
+Skips raw sensor JSON folders, strips 100%-empty columns, keeps compact CSV blocks instead of padded tables, and disables deduplication:
+
+```bash
+python fileMerger.py -d "./health-export" -o health.md \
+  --exclude jsons \
+  --drop-empty-cols \
+  --table-format csv \
+  --csv-limit 0 \
+  --no-dedup
+```
+
+### Compile a study pack or research folder
+Combines lecture PDFs, PowerPoint decks (including speaker notes), Jupyter notebooks with outputs, and Markdown notes into one searchable file:
+
+```bash
+python fileMerger.py -d "./CS-Semester1" -o study_guide.md \
+  --include-nb-outputs \
+  --verbose
+```
+
+### Stay under LLM upload limits with automatic splitting
+Splits output cleanly on file boundaries into `archive_part1.md`, `archive_part2.md`, etc., each with its own Table of Contents and token estimate:
+
+```bash
+python fileMerger.py -d ./large-repo -o archive.md --split-mb 20
+```
+
+### Audit before merging (dry run)
+Lists every matched file, its raw size, and anything that would be skipped by `--max-file-mb`—without writing to disk:
+
+```bash
+python fileMerger.py -d ./my-project --respect-gitignore --dry-run
+```
+
+---
+
+## Supported Formats
+
+| Category | Formats | Dependency |
+|---|---|---|
+| **Plain text & docs** | `.txt`, `.md`, `.markdown`, `.rst`, `.org`, `.log` | None (stdlib) |
+| **Source code & config** | 60+ languages & special files (`Dockerfile`, `Makefile`, etc.) | None (stdlib) |
+| **Structured data** | `.csv`, `.tsv`, `.json`, `.jsonl`, `.ndjson` | None (stdlib) |
+| **Jupyter notebooks** | `.ipynb` (markdown, code, raw cells, optional outputs) | None (stdlib) |
+| **Excel workbooks** | `.xlsx`, `.xlsm` (multi-sheet, streaming read-only) | `openpyxl` *(optional)* |
+| **PDF documents** | `.pdf` (page markers, encryption & scanned-PDF handling) | `pypdf` *(optional)* |
+| **Word documents** | `.docx` (headings, paragraphs, and tables in document order) | `python-docx` *(optional)* |
+| **PowerPoint decks** | `.pptx` (slides, tables, grouped shapes, speaker notes) | `python-pptx` *(optional)* |
+| **Extended (`--markitdown`)** | `.xls`, `.epub`, `.msg`, `.rtf`, `.odt`, `.ods`, `.odp` | `markitdown` *(optional)* |
+
+<details>
+<summary><strong>View all 60+ built-in code, config, and special filenames</strong></summary>
+
+* **Programming:** `.py`, `.pyw`, `.pyi`, `.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.jsx`, `.java`, `.c`, `.h`, `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.cs`, `.go`, `.rs`, `.rb`, `.php`, `.swift`, `.kt`, `.kts`, `.scala`, `.r`, `.lua`, `.dart`, `.zig`
+* **Web & API:** `.html`, `.htm`, `.css`, `.scss`, `.sass`, `.less`, `.vue`, `.svelte`, `.xml`, `.graphql`, `.gql`, `.proto`
+* **Shell, SQL & DevOps:** `.sql`, `.sh`, `.bash`, `.zsh`, `.fish`, `.ps1`, `.bat`, `.cmd`, `.dockerfile`, `.tf`, `.hcl`, `.gradle`, `.cmake`
+* **Config & Academic:** `.yaml`, `.yml`, `.toml`, `.ini`, `.cfg`, `.conf`, `.env.example`, `.tex`, `.bib`
+* **Extensionless / Special files:** `Dockerfile`, `Makefile`, `GNUmakefile`, `Justfile`, `Procfile`, `CMakeLists.txt`, `requirements.txt`, `LICENSE`, `README`
+
+</details>
+
+---
+
+## CLI Reference
+
+### Input & Output
+
+| Flag | Default | Description |
+|---|---|---|
+| `-d`, `--directory DIR` | `.` | Root directory to scan |
+| `-o`, `--output FILE` | `merged.md` | Output Markdown file path |
+| `--split-mb MB` | `0` | Split output into `*_partN.md` files of ~`MB` each (`0` = single file) |
+| `--dry-run` | *(off)* | Preview discovered files and raw sizes without writing output |
+| `--version` | — | Print `fileMerger` version and exit |
+
+### Size & Truncation Controls
+
+| Flag | Default | Description |
+|---|---|---|
+| `--csv-limit N` | `50` | Max rows per CSV/TSV/XLSX/JSONL file (`0` = unlimited) |
+| `--json-limit N` | `50000` | Max characters per JSON file (`0` = unlimited) |
+| `--max-file-mb MB` | `25` | Skip individual files larger than `MB` (`0` = unlimited) |
+
+### Formatting & Extraction
+
+| Flag | Default | Description |
+|---|---|---|
+| `--table-format FMT` | `compact-md` | Table output style: `compact-md`, `markdown` (padded), or `csv` (smallest) |
+| `--drop-empty-cols` | *(off)* | Strip columns that are 100% empty in CSV/TSV/XLSX tables |
+| `--compact-json` | *(off)* | Minify JSON instead of pretty-printing with indentation |
+| `--include-nb-outputs` | *(off)* | Include text and error outputs from Jupyter notebook cells |
+| `--no-tree` | *(off)* | Omit the Directory Tree section at the top of the document |
+| `--markitdown` | *(off)* | Use [`microsoft/markitdown`](https://github.com/microsoft/markitdown) (if installed) for extra formats & error fallbacks |
+
+### Filtering
+
+| Flag | Default | Description |
+|---|---|---|
+| `--exclude DIR ...` | *(defaults)* | Additional directory names to prune during scan |
+| `--only-ext EXT ...` | *(all)* | Include only listed extensions (e.g. `--only-ext .py .md`) |
+| `--exclude-ext EXT ...` | *(none)* | Skip listed extensions (e.g. `--exclude-ext .json .log`) |
+| `--include-glob PAT ...` | *(all)* | Include only files matching at least one glob pattern |
+| `--exclude-glob PAT ...` | *(none)* | Skip files or directories matching any glob pattern |
+| `--respect-gitignore` | *(off)* | Honor ignore rules from the target root's `.gitignore` |
+| `--max-depth N` | `0` | Maximum recursion depth (`0` = unlimited) |
+
+### Deduplication & Logging
+
+| Flag | Default | Description |
+|---|---|---|
+| `--no-dedup` | *(off)* | Disable duplicate content removal |
+| `--dedup-min-chars N` | `40` | Minimum length for intra-document block deduplication |
+| `-v`, `--verbose` | *(off)* | Print status for every discovered file |
+| `-q`, `--quiet` | *(off)* | Suppress all output except errors |
+
+<details>
+<summary><strong>Default excluded directories (automatically pruned)</strong></summary>
+
+`.git`, `.hg`, `.svn`, `__pycache__`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.tox`, `.nox`, `node_modules`, `.venv`, `venv`, `env`, `.env`, `dist`, `build`, `target`, `out`, `.next`, `.nuxt`, `.cache`, `.idea`, `.vscode`, `.gradle`, `coverage`, `htmlcov`
+
+*(Exclusion checks only apply inside the scanned `--directory`, so parent folders outside your target path won't interfere. `fileMerger.py`, the output file, and any prior `*_partN.md` split files are also excluded dynamically.)*
+
+</details>
+
+---
+
+## Under the Hood
+
+* **Streaming CSV/TSV recovery:** Sniffs delimiters across lines 2–20, honors Excel `sep=` headers, detects and skips single-line metadata banners, trims trailing-comma empty fields (when ≥80% of rows share an extra empty trailing column), normalizes ragged rows, and stops reading immediately once `--csv-limit` is reached.
+* **Encoding fallback & binary guard:** Detects UTF-8/UTF-16/UTF-32 BOMs, rejects binary files via null-byte inspection, and cascades through `utf-8-sig → utf-8 → cp1252 → cp1256 → latin-1`.
+* **Fast-path JSON truncation:** When `--json-limit` is active on a multi-megabyte JSON file, `fileMerger` slices the preview directly from disk instead of parsing the entire JSON tree into memory.
+* **Collision-safe code fences:** Automatically widens backtick fences (` ```` `) whenever a file's contents already contain triple backticks, keeping rendered Markdown intact.
+* **SHA-256 deduplication:** Lowercases and whitespace-normalizes blocks before hashing them to 32-byte digests. Intra-document extractors (Word, PowerPoint, notebooks) enforce `--dedup-min-chars` (default `40`) so short headings or repeated labels like `"Summary"` are never stripped.
+* **Honest failure reporting:** Files that fail extraction, exceed `--max-file-mb`, or require a missing optional package are never counted as included—they are summarized cleanly in a dedicated `Warnings & Errors` section at the end of the output.
+
+---
+
+## Sample Output
+
+```markdown
+# Merged Document
+
+## Directory Tree
+
+```text
+.
+├── src/
+│   ├── app.py
+│   └── utils.py
+├── data/
+│   └── metrics.csv
+└── README.md
+```
+
+## Table of Contents
+
+- [README.md](#readmemd)
+- [data/metrics.csv](#datametricscsv)
+- [src/app.py](#srcapppy)
+- [src/utils.py](#srcutilspy)
+
+---
+
+## data/metrics.csv
+
+| date | steps | avg_hr |
+|---|---|---|
+| 2026-12-29 | 11420 | 64 |
+| 2026-12-30 | 9850 | 62 |
+
+---
+
+## src/app.py
+
+```python
+def main() -> None:
+    print("Hello, world!")
+```
+
+---
+
+## Statistics
+
+- Source directory: `/path/to/project`
+- Files discovered: 4
+- Files processed: 4
+- Files included (this document): 4
+- Duplicate blocks removed: 0
+- Estimated tokens (body): ~1,420
+```
+
+---
+
+## Relationship to `microsoft/markitdown`
+
+[`microsoft/markitdown`](https://github.com/microsoft/markitdown) is a dedicated **1-to-1 document converter** with broad enterprise and multimedia support (audio transcription, image captioning, Outlook `.msg`, EPUB, Azure Document Intelligence, and an MCP server).
+
+`fileMerger` focuses on the **many-to-1 compilation layer**: fast pruned directory walking, codebase packaging, streaming fault-tolerant CSV/TSV handling, deduplication, token estimation, and size splitting—with zero required dependencies. The two work together: install `markitdown` and pass `--markitdown` to unlock `.epub`, `.msg`, `.rtf`, `.xls`, and OpenDocument formats inside `fileMerger` merges.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE) for details.
