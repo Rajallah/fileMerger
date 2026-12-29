@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-fileMerger v2 — Fault-Tolerant Universal File-to-Markdown Compiler
-==================================================================
+fileMerger v2.1 — Fault-Tolerant Universal File-to-Markdown Compiler
+====================================================================
 Recursively scans a directory, extracts text from code, data, notebook,
-and document files, optionally deduplicates content, and compiles everything
-into one (or size-split) LLM-ready Markdown document.
+and document files, optionally deduplicates and redacts PII, and compiles
+everything into one (or size-split) LLM-ready Markdown document.
 
 Zero required third-party dependencies for text, code, JSON/JSONL, CSV/TSV,
 and Jupyter notebooks (.ipynb). Optional libraries (pypdf, python-docx,
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+from collections import deque
 import csv
 import fnmatch
 import hashlib
@@ -29,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 # ---------------------------------------------------------------------------
 # Format & Language Registry
@@ -190,6 +191,55 @@ ENCODING_CANDIDATES: tuple[str, ...] = (
     "latin-1",
 )
 
+# ---------------------------------------------------------------------------
+# PII Patterns & Column Keywords
+# ---------------------------------------------------------------------------
+
+PII_COL_KEYWORDS: tuple[str, ...] = (
+    "phone",
+    "mobile",
+    "email",
+    "e_mail",
+    "birth",
+    "dob",
+    "ssn",
+    "passport",
+    "latitude",
+    "longitude",
+    "street_address",
+    "home_address",
+    "ip_address",
+)
+
+PII_KV_KEYWORDS: tuple[str, ...] = PII_COL_KEYWORDS + (
+    "birthday",
+    "full_name",
+    "user_name",
+    "nickname",
+    "account_id",
+)
+
+_RE_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----"
+)
+_RE_SECRET_TOKEN = re.compile(
+    r"\b(?:"
+    r"sk-[A-Za-z0-9_-]{20,}"
+    r"|gh[pousr]_[A-Za-z0-9]{30,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_-]{35}"
+    r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r")\b"
+)
+_RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_RE_INTL_PHONE = re.compile(
+    r"(?<![\w./-])\+[1-9]\d{0,2}(?:[\s.-]?\(?\d{1,4}\)?){2,4}(?![\w.-])"
+)
+_RE_LOCAL_PHONE = re.compile(
+    r"(?<![\w./-])(?:\(\d{3}\)\s?|\d{3}[-.])\d{3}[-.]\d{4}(?![\w.-])"
+)
+
 
 # ---------------------------------------------------------------------------
 # Data Structures
@@ -200,13 +250,17 @@ class MergeConfig:
     directory: Path
     output: Path
     csv_limit: int = 50
+    csv_tail: int = 0
     json_limit: int = 50_000
     max_file_mb: float = 25.0
     split_mb: float = 0.0
     table_format: str = "compact-md"  # compact-md | markdown | csv
     drop_empty_cols: bool = False
+    drop_cols_globs: list[str] = field(default_factory=list)
     compact_json: bool = False
     include_nb_outputs: bool = False
+    sort_by: str = "path"  # path | size-asc | size-desc
+    redact: bool = False
     exclude_dirs: set[str] = field(default_factory=set)
     only_ext: set[str] = field(default_factory=set)
     exclude_ext: set[str] = field(default_factory=set)
@@ -230,6 +284,8 @@ class ExtractResult:
     note: str = ""
     truncated: bool = False
     missing_package: str = ""
+    redactions: int = 0
+    pii_hits: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -242,6 +298,8 @@ class RunStats:
     skipped_binary: int = 0
     failed: int = 0
     truncated: int = 0
+    redactions: int = 0
+    pii_findings: dict[str, int] = field(default_factory=dict)
     missing_packages: set[str] = field(default_factory=set)
     errors: list[tuple[str, str]] = field(default_factory=list)
 
@@ -277,6 +335,129 @@ class Deduplicator:
 
 
 # ---------------------------------------------------------------------------
+# PII Scanning & Redaction Helpers
+# ---------------------------------------------------------------------------
+
+def _merge_hits(target: dict[str, int], extra: dict[str, int]) -> None:
+    for k, v in extra.items():
+        if v > 0:
+            target[k] = target.get(k, 0) + v
+
+
+def _is_pii_name(name: str, keywords: tuple[str, ...] = PII_COL_KEYWORDS) -> bool:
+    low = name.strip().lower()
+    return any(k in low for k in keywords)
+
+
+def _process_table_pii(
+    headers: list[str],
+    rows: list[list[object]],
+    redact: bool,
+) -> tuple[list[list[object]], int, dict[str, int]]:
+    """Detect (and optionally redact) sensitive columns and key/value PII rows."""
+    redactions = 0
+    hits: dict[str, int] = {}
+    if not headers or not rows:
+        return rows, redactions, hits
+
+    out_rows = [list(r) for r in rows] if redact else rows
+
+    # 1. Sensitive columns (e.g., latitude, longitude, phone, birth_date, email)
+    for col_idx, col_name in enumerate(headers):
+        if not _is_pii_name(col_name, PII_COL_KEYWORDS):
+            continue
+        non_empty = 0
+        for row in out_rows:
+            if col_idx < len(row) and row[col_idx] is not None and str(row[col_idx]).strip():
+                non_empty += 1
+                if redact:
+                    row[col_idx] = "[REDACTED_FIELD]"
+                    redactions += 1
+        if non_empty > 0:
+            hits["sensitive_columns"] = hits.get("sensitive_columns", 0) + 1
+
+    # 2. Key-value profile tables (e.g., Samsung Health user_profile.csv)
+    key_idx = next(
+        (i for i, h in enumerate(headers) if h.split(".")[-1].strip().lower() == "key"),
+        None,
+    )
+    val_idx = next(
+        (
+            i
+            for i, h in enumerate(headers)
+            if h.split(".")[-1].strip().lower() in ("value", "text_value", "string_value")
+        ),
+        None,
+    )
+    if key_idx is not None and val_idx is not None:
+        for row in out_rows:
+            if key_idx < len(row) and val_idx < len(row):
+                k_str = str(row[key_idx] or "")
+                v_str = str(row[val_idx] or "").strip()
+                if v_str and _is_pii_name(k_str, PII_KV_KEYWORDS):
+                    hits["sensitive_profile_fields"] = (
+                        hits.get("sensitive_profile_fields", 0) + 1
+                    )
+                    if redact:
+                        row[val_idx] = "[REDACTED_VALUE]"
+                        redactions += 1
+
+    return out_rows, redactions, hits
+
+
+def scan_or_redact_text(
+    text: str, redact: bool
+) -> tuple[str, int, dict[str, int]]:
+    """Scan text for emails, phone numbers, and secrets; redact if enabled."""
+    redactions = 0
+    hits: dict[str, int] = {}
+
+    def _apply(
+        pattern: re.Pattern[str],
+        label: str,
+        placeholder: str,
+        src: str,
+        validator=None,
+    ) -> str:
+        nonlocal redactions
+        count = 0
+
+        def _repl(match: re.Match[str]) -> str:
+            nonlocal count, redactions
+            matched = match.group(0)
+            if validator is not None and not validator(matched):
+                return matched
+            count += 1
+            if redact:
+                redactions += 1
+                return placeholder
+            return matched
+
+        updated = pattern.sub(_repl, src) if redact else src
+        if not redact:
+            for m in pattern.finditer(src):
+                if validator is None or validator(m.group(0)):
+                    count += 1
+        if count > 0:
+            hits[label] = hits.get(label, 0) + count
+        return updated
+
+    def _valid_intl_phone(s: str) -> bool:
+        digits = sum(c.isdigit() for c in s)
+        return 8 <= digits <= 15
+
+    text = _apply(_RE_PRIVATE_KEY, "private_keys", "[REDACTED_PRIVATE_KEY]", text)
+    text = _apply(_RE_SECRET_TOKEN, "secrets", "[REDACTED_SECRET]", text)
+    text = _apply(_RE_EMAIL, "emails", "[REDACTED_EMAIL]", text)
+    text = _apply(
+        _RE_INTL_PHONE, "phones", "[REDACTED_PHONE]", text, validator=_valid_intl_phone
+    )
+    text = _apply(_RE_LOCAL_PHONE, "phones", "[REDACTED_PHONE]", text)
+
+    return text, redactions, hits
+
+
+# ---------------------------------------------------------------------------
 # Encoding, Binary Detection & Markdown Formatting Helpers
 # ---------------------------------------------------------------------------
 
@@ -291,7 +472,6 @@ def detect_encoding(path: Path, sample_bytes: int = 65_536) -> Optional[str]:
     if not raw:
         return "utf-8"
 
-    # Check explicit BOMs first (UTF-16/UTF-32 contain null bytes legitimately)
     if raw.startswith(codecs.BOM_UTF8):
         return "utf-8-sig"
     if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
@@ -299,7 +479,6 @@ def detect_encoding(path: Path, sample_bytes: int = 65_536) -> Optional[str]:
     if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         return "utf-16"
 
-    # Heuristic binary check: null byte in non-UTF16/32 stream
     if b"\x00" in raw[:8192]:
         return None
 
@@ -316,10 +495,6 @@ def detect_encoding(path: Path, sample_bytes: int = 65_536) -> Optional[str]:
 def read_text_safe(
     path: Path, max_chars: int = 0
 ) -> tuple[Optional[str], Optional[str]]:
-    """
-    Safely read text with encoding fallback.
-    Returns (text, encoding) or (None, None) if binary.
-    """
     enc = detect_encoding(path)
     if enc is None:
         return None, None
@@ -384,7 +559,6 @@ def format_table(
         lines.extend(fmt_row(r) for r in clean_rows)
         return "\n".join(lines)
 
-    # Default: compact-md (valid GitHub-flavored Markdown, zero whitespace bloat)
     lines = [
         "| " + " | ".join(clean_headers) + " |",
         "|" + "|".join("---" for _ in clean_headers) + "|",
@@ -450,7 +624,7 @@ class GitIgnoreMatcher:
     """Lightweight .gitignore pattern matcher rooted at the scan directory."""
 
     def __init__(self, root: Path) -> None:
-        self.rules: list[tuple[bool, bool, str]] = []  # (negated, dir_only, pattern)
+        self.rules: list[tuple[bool, bool, str]] = []
         gitignore = root / ".gitignore"
         if gitignore.is_file():
             text, _ = read_text_safe(gitignore)
@@ -479,7 +653,6 @@ class GitIgnoreMatcher:
         ignored = False
         for negated, dir_only, pattern in self.rules:
             if dir_only and not is_dir:
-                # Still match files living inside an ignored directory
                 if not any(
                     fnmatch.fnmatch(part, pattern)
                     for part in rel_posix.split("/")[:-1]
@@ -495,6 +668,61 @@ class GitIgnoreMatcher:
             if matched:
                 ignored = not negated
         return ignored
+
+
+# ---------------------------------------------------------------------------
+# Tabular Filtering Helpers
+# ---------------------------------------------------------------------------
+
+def _filter_columns_by_glob(
+    headers: list[str],
+    rows: list[list[object]],
+    patterns: list[str],
+) -> tuple[list[str], list[list[object]], int]:
+    if not patterns or not headers:
+        return headers, rows, 0
+
+    low_pats = [p.lower() for p in patterns]
+    keep_indices: list[int] = []
+    for i, h in enumerate(headers):
+        h_low = h.lower()
+        h_short = h_low.split(".")[-1]
+        if any(
+            fnmatch.fnmatch(h_low, pat) or fnmatch.fnmatch(h_short, pat)
+            for pat in low_pats
+        ):
+            continue
+        keep_indices.append(i)
+
+    dropped = len(headers) - len(keep_indices)
+    if dropped == 0:
+        return headers, rows, 0
+
+    new_headers = [headers[i] for i in keep_indices]
+    new_rows = [[row[i] for i in keep_indices if i < len(row)] for row in rows]
+    return new_headers, new_rows, dropped
+
+
+def _drop_empty_columns(
+    headers: list[str], rows: list[list[object]]
+) -> tuple[list[str], list[list[object]], int]:
+    if not rows or not headers:
+        return headers, rows, 0
+    keep_indices = [
+        i
+        for i in range(len(headers))
+        if any(
+            row[i] is not None and str(row[i]).strip() != ""
+            for row in rows
+            if i < len(row)
+        )
+    ]
+    if not keep_indices:
+        return headers, rows, 0
+    dropped = len(headers) - len(keep_indices)
+    new_headers = [headers[i] for i in keep_indices]
+    new_rows = [[row[i] for i in keep_indices] for row in rows]
+    return new_headers, new_rows, dropped
 
 
 # ---------------------------------------------------------------------------
@@ -524,8 +752,6 @@ def extract_json(
 ) -> ExtractResult:
     file_size = path.stat().st_size
 
-    # Fast-path for huge JSONs when a character limit is active: avoid parsing
-    # hundreds of megabytes just to keep the first N characters.
     if cfg.json_limit > 0 and file_size > max(cfg.json_limit * 4, 2_000_000):
         preview, _ = read_text_safe(path, max_chars=cfg.json_limit)
         if preview is None:
@@ -582,24 +808,47 @@ def extract_jsonl(
     if enc is None:
         return ExtractResult(status="skipped_binary")
 
-    lines_out: list[str] = []
-    total_chars = 0
     truncated = False
-    row_limit = cfg.csv_limit  # reuse row limit for line-oriented JSON
+    total_records = 0
 
-    with open(path, "r", encoding=enc, errors="replace") as fh:
-        for raw_line in fh:
-            line = raw_line.strip()
-            if not line:
-                continue
-            if row_limit > 0 and len(lines_out) >= row_limit:
-                truncated = True
-                break
-            if cfg.json_limit > 0 and total_chars + len(line) > cfg.json_limit:
-                truncated = True
-                break
-            lines_out.append(line)
-            total_chars += len(line) + 1
+    if cfg.csv_tail > 0:
+        tail_buf: deque[str] = deque(maxlen=cfg.csv_tail)
+        with open(path, "r", encoding=enc, errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                tail_buf.append(line)
+                total_records += 1
+        lines_out = list(tail_buf)
+        truncated = total_records > cfg.csv_tail
+        if cfg.json_limit > 0:
+            kept: list[str] = []
+            chars = 0
+            for line in reversed(lines_out):
+                if chars + len(line) > cfg.json_limit and kept:
+                    truncated = True
+                    break
+                kept.append(line)
+                chars += len(line) + 1
+            lines_out = list(reversed(kept))
+    else:
+        lines_out = []
+        total_chars = 0
+        row_limit = cfg.csv_limit
+        with open(path, "r", encoding=enc, errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if row_limit > 0 and len(lines_out) >= row_limit:
+                    truncated = True
+                    break
+                if cfg.json_limit > 0 and total_chars + len(line) > cfg.json_limit:
+                    truncated = True
+                    break
+                lines_out.append(line)
+                total_chars += len(line) + 1
 
     if not lines_out:
         return ExtractResult(status="empty")
@@ -610,13 +859,18 @@ def extract_jsonl(
 
     block = make_fence(body, "json")
     if truncated:
-        block += f"\n\n*JSONL truncated after {len(lines_out):,} records.*"
+        if cfg.csv_tail > 0:
+            block += (
+                f"\n\n*JSONL tail: showing last {len(lines_out):,} "
+                f"of {total_records:,} records.*"
+            )
+        else:
+            block += f"\n\n*JSONL truncated after {len(lines_out):,} records.*"
 
     return ExtractResult(content=block, status="ok", truncated=truncated)
 
 
 def _sniff_delimiter(path: Path, encoding: str, default_delim: str) -> str:
-    """Sniff CSV delimiter using lines 2..20 first to avoid metadata banner interference."""
     with open(path, "r", encoding=encoding, errors="replace") as fh:
         lines = []
         for _ in range(25):
@@ -637,27 +891,6 @@ def _sniff_delimiter(path: Path, encoding: str, default_delim: str) -> str:
         return default_delim
 
 
-def _drop_empty_columns(
-    headers: list[str], rows: list[list[object]]
-) -> tuple[list[str], list[list[object]]]:
-    if not rows or not headers:
-        return headers, rows
-    keep_indices = [
-        i
-        for i in range(len(headers))
-        if any(
-            row[i] is not None and str(row[i]).strip() != ""
-            for row in rows
-            if i < len(row)
-        )
-    ]
-    if not keep_indices:
-        return headers, rows
-    new_headers = [headers[i] for i in keep_indices]
-    new_rows = [[row[i] for i in keep_indices] for row in rows]
-    return new_headers, new_rows
-
-
 def extract_csv(
     path: Path, dedup: Optional[Deduplicator], cfg: MergeConfig
 ) -> ExtractResult:
@@ -666,7 +899,8 @@ def extract_csv(
     - Auto-detects encoding & delimiter
     - Handles Excel `sep=` directives and 1-line metadata preambles (e.g. Samsung Health)
     - Automatically strips trailing-comma empty fields and normalizes ragged rows
-    - Streams only up to `--csv-limit` rows so huge CSVs stay instant
+    - Constant-memory streaming for both head (`--csv-limit`) and tail (`--csv-tail`)
+    - Supports `--drop-cols-glob`, `--drop-empty-cols`, and PII column/KV redaction
     """
     enc = detect_encoding(path)
     if enc is None:
@@ -675,14 +909,12 @@ def extract_csv(
     default_delim = "\t" if path.suffix.lower() == ".tsv" else ","
     delimiter = _sniff_delimiter(path, enc, default_delim)
 
-    # Read first few non-empty rows to detect preambles / sep= directives
     notes: list[str] = []
     truncated = False
-    raw_rows: list[list[str]] = []
+    total_data_rows = 0
 
     try:
         with open(path, "r", encoding=enc, errors="replace", newline="") as fh:
-            # Check for Excel `sep=X` directive on line 1
             pos = fh.tell()
             first_line = fh.readline()
             if not first_line:
@@ -694,42 +926,66 @@ def extract_csv(
                 fh.seek(pos)
 
             reader = csv.reader(fh, delimiter=delimiter)
-            # We may skip 1 preamble row + 1 header row, so buffer up to limit + 3
+
+            # Buffer first 3 non-empty rows to detect 1-line metadata banners
+            probe: list[list[str]] = []
             for row in reader:
                 if not any(cell.strip() for cell in row):
                     continue
-                raw_rows.append(row)
-                if cfg.csv_limit > 0 and len(raw_rows) >= cfg.csv_limit + 3:
-                    truncated = True
+                probe.append(row)
+                if len(probe) == 3:
                     break
+
+            if not probe:
+                return ExtractResult(status="empty")
+
+            if (
+                len(probe) >= 2
+                and len(probe[0]) < len(probe[1])
+                and len(probe[1]) >= 3
+                and (len(probe) == 2 or abs(len(probe[2]) - len(probe[1])) <= 1)
+            ):
+                banner = ", ".join(c.strip() for c in probe[0] if c.strip())
+                if banner:
+                    notes.append(f"*Metadata header skipped: `{banner[:160]}`*")
+                headers = [c.strip() for c in probe[1]]
+                seed_rows = probe[2:]
+            else:
+                headers = [c.strip() for c in probe[0]]
+                seed_rows = probe[1:]
+
+            # Stream remaining rows according to --csv-tail or --csv-limit
+            if cfg.csv_tail > 0:
+                tail_buf: deque[list[str]] = deque(maxlen=cfg.csv_tail)
+                for r in seed_rows:
+                    tail_buf.append(r)
+                    total_data_rows += 1
+                for row in reader:
+                    if not any(cell.strip() for cell in row):
+                        continue
+                    tail_buf.append(row)
+                    total_data_rows += 1
+                data_rows = list(tail_buf)
+                truncated = total_data_rows > cfg.csv_tail
+            elif cfg.csv_limit > 0:
+                data_rows = list(seed_rows[: cfg.csv_limit])
+                truncated = len(seed_rows) > cfg.csv_limit
+                if not truncated:
+                    for row in reader:
+                        if not any(cell.strip() for cell in row):
+                            continue
+                        if len(data_rows) < cfg.csv_limit:
+                            data_rows.append(row)
+                        else:
+                            truncated = True
+                            break
+            else:
+                data_rows = list(seed_rows)
+                for row in reader:
+                    if any(cell.strip() for cell in row):
+                        data_rows.append(row)
     except csv.Error as exc:
         return ExtractResult(status="error", note=f"Could not read CSV: {exc}")
-
-    if not raw_rows:
-        return ExtractResult(status="empty")
-
-    # Detect 1-line metadata banner (e.g., Samsung Health exports where line 1 has
-    # a few metadata tokens, line 2 has N column headers, and line 3+ has N or N+1 fields)
-    if (
-        len(raw_rows) >= 2
-        and len(raw_rows[0]) < len(raw_rows[1])
-        and len(raw_rows[1]) >= 3
-        and (
-            len(raw_rows) == 2
-            or abs(len(raw_rows[2]) - len(raw_rows[1])) <= 1
-        )
-    ):
-        banner = ", ".join(c.strip() for c in raw_rows[0] if c.strip())
-        if banner:
-            notes.append(f"*Metadata header skipped: `{banner[:160]}`*")
-        raw_rows = raw_rows[1:]
-
-    headers = [c.strip() for c in raw_rows[0]]
-    data_rows = raw_rows[1:]
-
-    if cfg.csv_limit > 0 and len(data_rows) > cfg.csv_limit:
-        data_rows = data_rows[: cfg.csv_limit]
-        truncated = True
 
     # Strip consistent trailing empty field caused by trailing commas
     h_len = len(headers)
@@ -755,12 +1011,25 @@ def extract_csv(
         else:
             normalized_rows.append(r[:max_cols])
 
+    if cfg.drop_cols_globs:
+        headers, normalized_rows, dropped_glob = _filter_columns_by_glob(
+            headers, normalized_rows, cfg.drop_cols_globs
+        )
+        if not headers:
+            return ExtractResult(status="empty")
+        if dropped_glob > 0:
+            notes.append(f"*Dropped {dropped_glob} column(s) via --drop-cols-glob.*")
+
     if cfg.drop_empty_cols:
-        orig_cols = len(headers)
-        headers, normalized_rows = _drop_empty_columns(headers, normalized_rows)
-        dropped = orig_cols - len(headers)
-        if dropped > 0:
-            notes.append(f"*Dropped {dropped} empty column(s).*")
+        headers, normalized_rows, dropped_empty = _drop_empty_columns(
+            headers, normalized_rows
+        )
+        if dropped_empty > 0:
+            notes.append(f"*Dropped {dropped_empty} empty column(s).*")
+
+    normalized_rows, tbl_redactions, tbl_hits = _process_table_pii(
+        headers, normalized_rows, redact=cfg.redact
+    )
 
     table = format_table(headers, normalized_rows, cfg.table_format)
     if not table.strip():
@@ -770,10 +1039,21 @@ def extract_csv(
         return ExtractResult(status="duplicate")
 
     if truncated:
-        notes.append(f"*Showing first {len(normalized_rows):,} rows (truncated).*")
+        if cfg.csv_tail > 0:
+            notes.append(
+                f"*Showing last {len(normalized_rows):,} of {total_data_rows:,} rows (tail).*"
+            )
+        else:
+            notes.append(f"*Showing first {len(normalized_rows):,} rows (truncated).*")
 
     output = table if not notes else table + "\n\n" + "\n".join(notes)
-    return ExtractResult(content=output, status="ok", truncated=truncated)
+    return ExtractResult(
+        content=output,
+        status="ok",
+        truncated=truncated,
+        redactions=tbl_redactions,
+        pii_hits=tbl_hits,
+    )
 
 
 def extract_xlsx(
@@ -790,6 +1070,8 @@ def extract_xlsx(
 
     parts: list[str] = []
     any_truncated = False
+    total_redactions = 0
+    total_hits: dict[str, int] = {}
 
     try:
         wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
@@ -800,8 +1082,12 @@ def extract_xlsx(
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
             headers: list[str] = []
-            rows: list[list[object]] = []
             sheet_truncated = False
+            total_sheet_rows = 0
+            tail_buf: deque[list[object]] = deque(
+                maxlen=cfg.csv_tail if cfg.csv_tail > 0 else None
+            )
+            rows_list: list[list[object]] = []
 
             for raw_row in ws.iter_rows(values_only=True):
                 if not any(cell is not None and str(cell).strip() != "" for cell in raw_row):
@@ -813,11 +1099,6 @@ def extract_xlsx(
                     ]
                     continue
 
-                if cfg.csv_limit > 0 and len(rows) >= cfg.csv_limit:
-                    sheet_truncated = True
-                    any_truncated = True
-                    break
-
                 row_list = list(raw_row)
                 if len(row_list) < len(headers):
                     row_list.extend([""] * (len(headers) - len(row_list)))
@@ -825,13 +1106,51 @@ def extract_xlsx(
                     headers.extend(
                         f"col_{i}" for i in range(len(headers) + 1, len(row_list) + 1)
                     )
-                rows.append(row_list)
+
+                if cfg.csv_tail > 0:
+                    tail_buf.append(row_list)
+                    total_sheet_rows += 1
+                elif cfg.csv_limit > 0:
+                    if len(rows_list) < cfg.csv_limit:
+                        rows_list.append(row_list)
+                    else:
+                        sheet_truncated = True
+                        any_truncated = True
+                        break
+                else:
+                    rows_list.append(row_list)
 
             if not headers:
                 continue
 
+            if cfg.csv_tail > 0:
+                rows = list(tail_buf)
+                if total_sheet_rows > cfg.csv_tail:
+                    sheet_truncated = True
+                    any_truncated = True
+            else:
+                rows = rows_list
+
+            # Normalize row lengths in case later rows extended headers
+            for r in rows:
+                if len(r) < len(headers):
+                    r.extend([""] * (len(headers) - len(r)))
+
+            if cfg.drop_cols_globs:
+                headers, rows, _ = _filter_columns_by_glob(
+                    headers, rows, cfg.drop_cols_globs
+                )
+                if not headers:
+                    continue
+
             if cfg.drop_empty_cols:
-                headers, rows = _drop_empty_columns(headers, rows)
+                headers, rows, _ = _drop_empty_columns(headers, rows)
+
+            rows, s_redactions, s_hits = _process_table_pii(
+                headers, rows, redact=cfg.redact
+            )
+            total_redactions += s_redactions
+            _merge_hits(total_hits, s_hits)
 
             table = format_table(headers, rows, cfg.table_format)
             if not table.strip():
@@ -840,9 +1159,16 @@ def extract_xlsx(
             if dedup is None or dedup.is_new(table):
                 section = f"### Sheet: {sheet_name}\n\n{table}"
                 if sheet_truncated:
-                    section += (
-                        f"\n\n*Showing first {len(rows):,} rows in sheet '{sheet_name}' (truncated).*"
-                    )
+                    if cfg.csv_tail > 0:
+                        section += (
+                            f"\n\n*Showing last {len(rows):,} of {total_sheet_rows:,} rows "
+                            f"in sheet '{sheet_name}' (tail).*"
+                        )
+                    else:
+                        section += (
+                            f"\n\n*Showing first {len(rows):,} rows "
+                            f"in sheet '{sheet_name}' (truncated).*"
+                        )
                 parts.append(section)
     except Exception as exc:
         return ExtractResult(status="error", note=f"Error reading workbook: {exc}")
@@ -853,7 +1179,11 @@ def extract_xlsx(
         return ExtractResult(status="empty")
 
     return ExtractResult(
-        content="\n\n".join(parts), status="ok", truncated=any_truncated
+        content="\n\n".join(parts),
+        status="ok",
+        truncated=any_truncated,
+        redactions=total_redactions,
+        pii_hits=total_hits,
     )
 
 
@@ -927,7 +1257,6 @@ def extract_docx(
 
     parts: list[str] = []
 
-    # Iterate paragraphs and tables in exact document order
     for child in doc.element.body.iterchildren():
         if isinstance(child, CT_P):
             para = Paragraph(child, doc)
@@ -940,7 +1269,7 @@ def extract_docx(
             style_name = (para.style.name or "") if para.style else ""
             m = re.match(r"^Heading\s+(\d+)$", style_name, re.IGNORECASE)
             if m:
-                level = min(6, int(m.group(1)) + 2)  # Nest under `## filename`
+                level = min(6, int(m.group(1)) + 2)
                 parts.append(f"{'#' * level} {text}")
             elif style_name.lower() == "title":
                 parts.append(f"### {text}")
@@ -986,7 +1315,6 @@ def extract_pptx(
 
     def _collect_shapes(shapes: Iterable, out: list[str]) -> None:
         for shape in shapes:
-            # Recurse into grouped shapes
             if hasattr(shape, "shapes"):
                 _collect_shapes(shape.shapes, out)
                 continue
@@ -1084,7 +1412,9 @@ def extract_notebook(
                             out_chunks.append(txt[:2000])
                     elif otype in ("execute_result", "display_data"):
                         plain = output.get("data", {}).get("text/plain", [])
-                        txt = ("".join(plain) if isinstance(plain, list) else str(plain)).strip()
+                        txt = (
+                            "".join(plain) if isinstance(plain, list) else str(plain)
+                        ).strip()
                         if txt:
                             out_chunks.append(txt[:2000])
                     elif otype == "error":
@@ -1150,38 +1480,52 @@ def extract_file(
 
     try:
         if suffix in PLAIN_TEXT_EXTENSIONS:
-            return extract_text_or_code(path, dedup)
-        if suffix in CODE_LANGUAGES:
-            return extract_text_or_code(path, dedup, lang=CODE_LANGUAGES[suffix])
-        if lower_name in SPECIAL_FILENAMES:
+            res = extract_text_or_code(path, dedup)
+        elif suffix in CODE_LANGUAGES:
+            res = extract_text_or_code(path, dedup, lang=CODE_LANGUAGES[suffix])
+        elif lower_name in SPECIAL_FILENAMES:
             lang = SPECIAL_FILENAMES[lower_name]
-            return extract_text_or_code(path, dedup, lang="" if lang == "markdown" else lang)
-        if suffix == ".json":
-            return extract_json(path, dedup, cfg)
-        if suffix in (".jsonl", ".ndjson"):
-            return extract_jsonl(path, dedup, cfg)
-        if suffix in (".csv", ".tsv"):
-            return extract_csv(path, dedup, cfg)
-        if suffix in (".xlsx", ".xlsm"):
-            return extract_xlsx(path, dedup, cfg)
-        if suffix == ".pdf":
-            return extract_pdf(path, dedup)
-        if suffix == ".docx":
-            return extract_docx(path, dedup, cfg)
-        if suffix == ".pptx":
-            return extract_pptx(path, dedup, cfg)
-        if suffix == ".ipynb":
-            return extract_notebook(path, dedup, cfg)
-        if cfg.use_markitdown and suffix in MARKITDOWN_EXTRA_EXTENSIONS:
-            return extract_with_markitdown(path, dedup)
+            res = extract_text_or_code(
+                path, dedup, lang="" if lang == "markdown" else lang
+            )
+        elif suffix == ".json":
+            res = extract_json(path, dedup, cfg)
+        elif suffix in (".jsonl", ".ndjson"):
+            res = extract_jsonl(path, dedup, cfg)
+        elif suffix in (".csv", ".tsv"):
+            res = extract_csv(path, dedup, cfg)
+        elif suffix in (".xlsx", ".xlsm"):
+            res = extract_xlsx(path, dedup, cfg)
+        elif suffix == ".pdf":
+            res = extract_pdf(path, dedup)
+        elif suffix == ".docx":
+            res = extract_docx(path, dedup, cfg)
+        elif suffix == ".pptx":
+            res = extract_pptx(path, dedup, cfg)
+        elif suffix == ".ipynb":
+            res = extract_notebook(path, dedup, cfg)
+        elif cfg.use_markitdown and suffix in MARKITDOWN_EXTRA_EXTENSIONS:
+            res = extract_with_markitdown(path, dedup)
+        else:
+            res = ExtractResult(status="empty")
     except PermissionError:
         return ExtractResult(status="error", note="Permission denied.")
     except Exception as exc:
         if cfg.use_markitdown:
-            return extract_with_markitdown(path, dedup)
-        return ExtractResult(status="error", note=f"Unexpected error: {exc}")
+            res = extract_with_markitdown(path, dedup)
+        else:
+            return ExtractResult(status="error", note=f"Unexpected error: {exc}")
 
-    return ExtractResult(status="empty")
+    # Uniform text-level PII scan / redaction pass across all formats
+    if res.status == "ok" and res.content:
+        cleaned, txt_redactions, txt_hits = scan_or_redact_text(
+            res.content, redact=cfg.redact
+        )
+        res.content = cleaned
+        res.redactions += txt_redactions
+        _merge_hits(res.pii_hits, txt_hits)
+
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -1222,14 +1566,18 @@ def discover_files(cfg: MergeConfig) -> list[Path]:
 
     def _on_walk_error(err: OSError) -> None:
         if not cfg.quiet:
-            print(f"Warning: could not access '{err.filename}': {err.strerror}", file=sys.stderr)
+            print(
+                f"Warning: could not access '{err.filename}': {err.strerror}",
+                file=sys.stderr,
+            )
 
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True, onerror=_on_walk_error):
+    for dirpath, dirnames, filenames in os.walk(
+        root, topdown=True, onerror=_on_walk_error
+    ):
         current = Path(dirpath)
         rel_dir = current.relative_to(root)
         depth = 0 if rel_dir == Path(".") else len(rel_dir.parts)
 
-        # Prune subdirectories in-place
         if cfg.max_depth > 0 and depth >= cfg.max_depth:
             dirnames[:] = []
         else:
@@ -1252,10 +1600,8 @@ def discover_files(cfg: MergeConfig) -> list[Path]:
             file_path = current / fname
             resolved = file_path.resolve()
 
-            # Dynamic self-exclusion and output-file exclusion
             if resolved == output_resolved or resolved == script_resolved:
                 continue
-            # Also exclude previously generated split parts of the same output
             if (
                 resolved.parent == output_resolved.parent
                 and resolved.name.startswith(f"{output_resolved.stem}_part")
@@ -1284,6 +1630,17 @@ def discover_files(cfg: MergeConfig) -> list[Path]:
                 continue
 
             found.append(file_path)
+
+    if cfg.sort_by == "size-asc":
+        found.sort(
+            key=lambda p: (p.stat().st_size, p.relative_to(root).as_posix().lower())
+        )
+    elif cfg.sort_by == "size-desc":
+        found.sort(
+            key=lambda p: (-p.stat().st_size, p.relative_to(root).as_posix().lower())
+        )
+    else:
+        found.sort(key=lambda p: p.relative_to(root).as_posix().lower())
 
     return found
 
@@ -1344,10 +1701,6 @@ class StreamingMarkdownWriter:
     def finalize(
         self, stats: RunStats, dedup: Optional[Deduplicator]
     ) -> list[tuple[Path, int, int]]:
-        """
-        Write final output file(s) and clean up temporary buffers.
-        Returns list of (path, byte_size, approx_tokens).
-        """
         written_files: list[tuple[Path, int, int]] = []
         total_parts = len(self.parts)
         all_paths = [p for part in self.parts for p in part.relative_paths]
@@ -1378,12 +1731,12 @@ class StreamingMarkdownWriter:
                     out.write("\n".join(part.toc) if part.toc else "*No files included.*")
                     out.write("\n")
 
-                    # Stream body in 1 MB chunks to keep RAM flat
                     with open(part.temp_path, "r", encoding="utf-8") as src:
                         shutil.copyfileobj(src, out, length=1024 * 1024)
 
                     out.write("\n---\n\n## Statistics\n\n")
                     out.write(f"- Source directory: `{self.cfg.directory}`\n")
+                    out.write(f"- Sort order: `{self.cfg.sort_by}`\n")
                     out.write(f"- Files discovered: {stats.discovered}\n")
                     out.write(f"- Files processed: {stats.processed}\n")
                     out.write(f"- Files included (this document): {part.included}\n")
@@ -1392,16 +1745,24 @@ class StreamingMarkdownWriter:
                     if stats.truncated:
                         out.write(f"- Files truncated by limits: {stats.truncated}\n")
                     if stats.skipped_size:
-                        out.write(f"- Skipped (exceeded --max-file-mb): {stats.skipped_size}\n")
+                        out.write(
+                            f"- Skipped (exceeded --max-file-mb): {stats.skipped_size}\n"
+                        )
                     if stats.skipped_binary:
                         out.write(f"- Skipped (binary): {stats.skipped_binary}\n")
                     if stats.failed:
                         out.write(f"- Failed / missing dependency: {stats.failed}\n")
                     if dedup is not None:
-                        out.write(f"- Duplicate blocks removed: {dedup.duplicates_removed}\n")
+                        out.write(
+                            f"- Duplicate blocks removed: {dedup.duplicates_removed}\n"
+                        )
                     else:
                         out.write("- Deduplication: disabled\n")
-                    out.write(f"- Estimated tokens (body): ~{estimate_tokens(part.chars_written):,}\n")
+                    if self.cfg.redact:
+                        out.write(f"- PII redactions applied: {stats.redactions:,}\n")
+                    out.write(
+                        f"- Estimated tokens (body): ~{estimate_tokens(part.chars_written):,}\n"
+                    )
 
                     if stats.errors and part.index == total_parts:
                         out.write("\n### Warnings & Errors\n\n")
@@ -1447,14 +1808,16 @@ Examples:
   # Merge current project into merged.md
   python fileMerger.py
 
-  # Compact LLM-ready export of data folders (skip raw JSONs, drop empty columns)
-  python fileMerger.py -d "./export" -o health.md --exclude jsons --drop-empty-cols --table-format csv
+  # Clean, PII-redacted export of recent time-series CSVs (newest rows, compact, small files first)
+  python fileMerger.py -d "./export" -o health.md --exclude jsons --drop-empty-cols \\
+    --drop-cols-glob "*uuid*" "*pkg_name*" "*extra_data*" --csv-tail 365 \\
+    --table-format csv --sort size-asc --redact --no-dedup
 
-  # Merge a codebase while respecting .gitignore and splitting into <= 20 MB parts
-  python fileMerger.py -d ./my-app -o codebase.md --respect-gitignore --split-mb 20
+  # Audit largest files before merging
+  python fileMerger.py -d ./export --sort size-desc --dry-run
 
-  # Preview what would be merged without writing any files
-  python fileMerger.py -d ./docs --dry-run
+  # Merge a codebase respecting .gitignore and splitting into <= 1 MB parts
+  python fileMerger.py -d ./my-app -o codebase.md --respect-gitignore --split-mb 1
         """,
     )
 
@@ -1472,6 +1835,10 @@ Examples:
         help="Output Markdown file path (default: merged.md)",
     )
     io_grp.add_argument(
+        "--sort", choices=("path", "size-asc", "size-desc"), default="path",
+        help="File ordering in output and dry-run (default: path)",
+    )
+    io_grp.add_argument(
         "--split-mb", type=float, default=0.0, metavar="MB",
         help="Split output into multiple part files of approx MB size; 0 = single file (default: 0)",
     )
@@ -1483,7 +1850,11 @@ Examples:
     limit_grp = parser.add_argument_group("Size & Truncation Controls")
     limit_grp.add_argument(
         "--csv-limit", type=int, default=50, metavar="N",
-        help="Max rows per CSV/TSV/XLSX/JSONL file; 0 = unlimited (default: 50)",
+        help="Max leading rows per CSV/TSV/XLSX/JSONL file; 0 = unlimited (default: 50)",
+    )
+    limit_grp.add_argument(
+        "--csv-tail", type=int, default=0, metavar="N",
+        help="Keep only the last N rows per CSV/TSV/XLSX/JSONL file (overrides --csv-limit)",
     )
     limit_grp.add_argument(
         "--json-limit", type=int, default=50_000, metavar="N",
@@ -1494,7 +1865,7 @@ Examples:
         help="Skip individual files larger than MB; 0 = unlimited (default: 25)",
     )
 
-    fmt_grp = parser.add_argument_group("Formatting & Extraction")
+    fmt_grp = parser.add_argument_group("Formatting, Privacy & Extraction")
     fmt_grp.add_argument(
         "--table-format", choices=("compact-md", "markdown", "csv"),
         default="compact-md",
@@ -1505,12 +1876,20 @@ Examples:
         help="Remove columns that are 100%% empty in CSV/TSV/XLSX tables",
     )
     fmt_grp.add_argument(
+        "--drop-cols-glob", nargs="+", default=[], metavar="PAT",
+        help="Drop CSV/TSV/XLSX columns whose name matches any glob (e.g. \"*uuid*\" \"*pkg_name*\")",
+    )
+    fmt_grp.add_argument(
         "--compact-json", action="store_true",
         help="Minify JSON output instead of pretty-printing with indentation",
     )
     fmt_grp.add_argument(
         "--include-nb-outputs", action="store_true",
         help="Include text/error outputs from Jupyter notebook cells",
+    )
+    fmt_grp.add_argument(
+        "--redact", action="store_true",
+        help="Mask emails, phone numbers, secrets, GPS/PII columns, and sensitive profile rows",
     )
     fmt_grp.add_argument(
         "--no-tree", action="store_true",
@@ -1588,13 +1967,17 @@ def main() -> None:
         directory=root,
         output=Path(args.output).resolve(),
         csv_limit=max(0, args.csv_limit),
+        csv_tail=max(0, args.csv_tail),
         json_limit=max(0, args.json_limit),
         max_file_mb=max(0.0, args.max_file_mb),
         split_mb=max(0.0, args.split_mb),
         table_format=args.table_format,
         drop_empty_cols=args.drop_empty_cols,
+        drop_cols_globs=list(args.drop_cols_glob),
         compact_json=args.compact_json,
         include_nb_outputs=args.include_nb_outputs,
+        sort_by=args.sort,
+        redact=args.redact,
         exclude_dirs=set(args.exclude),
         only_ext=_normalize_exts(args.only_ext),
         exclude_ext=_normalize_exts(args.exclude_ext),
@@ -1619,7 +2002,10 @@ def main() -> None:
 
     if not cfg.quiet:
         total_raw = sum(f.stat().st_size for f in files)
-        print(f"Found {len(files)} matching file(s) ({format_size(total_raw)} raw).\n")
+        print(
+            f"Found {len(files)} matching file(s) ({format_size(total_raw)} raw, "
+            f"sorted by {cfg.sort_by}).\n"
+        )
 
     # ── Dry-run preview ─────────────────────────────────────────────────────
     if cfg.dry_run:
@@ -1657,6 +2043,8 @@ def main() -> None:
         if result.status == "ok" and result.content.strip():
             writer.add_section(rel_posix, result.content)
             stats.included += 1
+            stats.redactions += result.redactions
+            _merge_hits(stats.pii_findings, result.pii_hits)
             if result.truncated:
                 stats.truncated += 1
                 if cfg.verbose:
@@ -1705,17 +2093,29 @@ def main() -> None:
             print(f"  Failed           : {stats.failed}")
         if dedup is not None:
             print(f"  Dupes removed    : {dedup.duplicates_removed}")
+        if cfg.redact:
+            print(f"  PII redacted     : {stats.redactions:,}")
+
+        if not cfg.redact and stats.pii_findings:
+            summary = ", ".join(
+                f"{k.replace('_', ' ')}: {v}"
+                for k, v in sorted(stats.pii_findings.items())
+            )
+            print(
+                f"\nPrivacy heads-up: detected potential PII ({summary}).\n"
+                "Re-run with --redact before uploading to a cloud LLM."
+            )
 
         if stats.missing_packages:
             pkgs = " ".join(sorted(stats.missing_packages))
             print(f"\nTip: install missing optional parser(s): pip install {pkgs}")
 
         total_bytes = sum(sz for _, sz, _ in written)
-        if total_bytes > 5 * 1024 * 1024 and cfg.split_mb == 0:
+        if total_bytes > 1 * 1024 * 1024 and cfg.split_mb == 0:
             print(
-                "\nHeads-up: output exceeds 5 MB (~1.3M+ tokens), which may exceed LLM "
-                "context windows.\nConsider --exclude, --csv-limit, --drop-empty-cols, "
-                "--table-format csv, or --split-mb."
+                "\nHeads-up: output exceeds 1 MB (~250k+ tokens), which may be silently "
+                "truncated by web LLM uploads.\nConsider --csv-tail, --drop-cols-glob, "
+                "--sort size-asc, or --split-mb 1."
             )
 
 
