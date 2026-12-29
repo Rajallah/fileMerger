@@ -6,7 +6,7 @@
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Core Dependencies: Zero](https://img.shields.io/badge/core%20dependencies-zero-2ea44f)](#quick-start)
-[![Release](https://img.shields.io/badge/version-2.1.0-blue)](https://github.com/Rajallah/fileMerger/releases)
+[![Release](https://img.shields.io/badge/version-2.2.0-blue)](https://github.com/Rajallah/fileMerger/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](LICENSE)
 
 [Quick Start](#quick-start) · [Recipes](#recipes) · [Supported Formats](#supported-formats) · [CLI Reference](#cli-reference) · [Under the Hood](#under-the-hood) · [Sample Output](#sample-output)
@@ -23,7 +23,7 @@ Built for dropping entire repositories, study packs, or multi-format exports int
 
 * **Zero required dependencies.** Runs immediately on Python 3.9+ for 60+ code/config formats, plain text, JSON/JSONL, CSV/TSV, and Jupyter notebooks (`.ipynb`). Office and PDF parsers load lazily—if a package isn't installed, the script skips only that format and prints the exact `pip install` command at the end.
 * **Survives real-world CSVs.** Standard parsers choke on metadata banners, trailing commas (such as Samsung Health exports), Excel `sep=` headers, semicolon delimiters, and non-UTF-8 encodings. `fileMerger` streams and normalizes them automatically without loading giant files into RAM.
-* **Engineered for LLM context windows.** Ships with compact non-padded Markdown tables (50–80% smaller than padded tables), raw CSV block output, empty-column and glob-based column stripping (`--drop-cols-glob`), newest-rows streaming tail slicing (`--csv-tail`), size-ordered output (`--sort size-asc`), JSON minification, approximate token counts, per-file size caps, a 1 MB web-upload truncation warning, and automatic multi-part splitting (`--split-mb`).
+* **Engineered for LLM context windows.** Ships with compact non-padded Markdown tables (50–80% smaller than padded tables), raw CSV block output, empty-column and glob-based column stripping (`--drop-cols-glob`), date filtering that works in any row order (`--csv-since`), streaming tail slicing (`--csv-tail`), size-ordered output (`--sort size-asc`), JSON minification, approximate token counts, per-file size caps, a 1 MB web-upload truncation warning, and automatic multi-part splitting (`--split-mb`).
 * **Privacy-aware by default.** Detects emails, phone numbers, API keys/private keys, GPS/PII columns, and sensitive profile fields—automatically warning you if unredacted PII is found, or masking it cleanly with `--redact`.
 * **Constant-memory streaming.** Writes sections to temporary buffers on disk and tracks duplicates via SHA-256 digests rather than holding gigabytes of text in memory.
 * **Rich document extraction.** Preserves Word heading hierarchy and tables in document order, extracts PowerPoint tables, grouped shapes, and speaker notes, flags encrypted or scanned PDFs, and optionally includes Jupyter cell outputs.
@@ -35,7 +35,7 @@ Built for dropping entire repositories, study packs, or multi-format exports int
 ### 1. Clone and run (no `pip install` required)
 
 ```bash
-git clone [https://github.com/Rajallah/fileMerger.git](https://github.com/Rajallah/fileMerger.git)
+git clone https://github.com/Rajallah/fileMerger.git
 cd fileMerger
 
 # Merge the current folder into merged.md
@@ -71,19 +71,24 @@ python fileMerger.py -d ./my-project -o codebase.md \
 ```
 
 ### Tame large, messy data exports (e.g., Samsung Health, analytics dumps)
-Skips raw sensor JSON folders, strips empty and metadata/UUID columns, keeps the newest 400 rows per table, redacts phone numbers/birth dates/GPS coordinates, and outputs compact CSV blocks ordered smallest-first:
+Skips raw sensor JSON folders, strips empty and metadata/UUID columns, keeps only rows from the given date onward, redacts phone numbers/birth dates/GPS coordinates, and outputs compact CSV blocks ordered smallest-first:
 
 ```bash
 python fileMerger.py -d "./health-export" -o health.md \
   --exclude jsons \
   --drop-empty-cols \
   --drop-cols-glob "*uuid*" "*pkg_name*" "*extra_data*" "*location_data*" \
-  --csv-tail 400 \
+  --csv-since 2026-12-01 \
   --table-format csv \
   --sort size-asc \
   --redact \
   --no-dedup
 ```
+
+To export the full history instead, replace `--csv-since 2026-12-01` with `--csv-limit 0`.
+
+> [!NOTE]
+> `--csv-tail N` keeps the last `N` rows **in file order**. Some exports, including Samsung Health's daily activity summary, aren't sorted by date, so use `--csv-since` when you want the most recent data.
 
 ### Compile a study pack or research folder
 Combines lecture PDFs, PowerPoint decks (including speaker notes), Jupyter notebooks with outputs, and Markdown notes into one searchable file:
@@ -154,8 +159,10 @@ python fileMerger.py -d ./my-project --respect-gitignore --sort size-desc --dry-
 
 | Flag | Default | Description |
 |---|---|---|
-| `--csv-limit N` | `50` | Max leading rows per CSV/TSV/XLSX/JSONL file (`0` = unlimited) |
-| `--csv-tail N` | `0` | Keep only the last `N` rows per CSV/TSV/XLSX/JSONL file (overrides `--csv-limit`) |
+| `--csv-limit N` | `50` | Max leading rows per CSV/TSV/XLSX/JSONL file (`0` = unlimited). Defaults to unlimited with `--csv-since` |
+| `--csv-tail N` | `0` | Keep only the last `N` rows per CSV/TSV/XLSX/JSONL file, in file order (overrides `--csv-limit`) |
+| `--csv-since DATE` | *(off)* | Keep only CSV/TSV/XLSX/JSONL rows dated on or after `DATE` (`YYYY-MM-DD` or `"YYYY-MM-DD HH:MM"`), in any row order |
+| `--csv-date-col PAT ...` | *(auto)* | Column name(s) or glob(s) to try first as the date column for `--csv-since` |
 | `--json-limit N` | `50000` | Max characters per JSON file (`0` = unlimited) |
 | `--max-file-mb MB` | `25` | Skip individual files larger than `MB` (`0` = unlimited) |
 
@@ -207,6 +214,7 @@ python fileMerger.py -d ./my-project --respect-gitignore --sort size-desc --dry-
 ## Under the Hood
 
 * **Streaming CSV/TSV recovery:** Sniffs delimiters across lines 2–20, honors Excel `sep=` headers, detects and skips single-line metadata banners, trims trailing-comma empty fields (when ≥80% of rows share an extra empty trailing column), normalizes ragged rows, and streams in constant memory for both `--csv-limit` (head) and `--csv-tail` (tail via `collections.deque`).
+* **Date filtering:** `--csv-since` picks a date column per table (`start_time`, `day_time`, `date`, `timestamp`, and similar) and confirms that at least 80% of its sampled values parse as dates. It reads year-first dates and 10/13-digit Unix timestamps, compares them as written (no time zone conversion), and runs before `--csv-limit` or `--csv-tail`. Rows without a readable date and tables without a date column are kept and noted in the output; tables with nothing new are skipped.
 * **Encoding fallback & binary guard:** Detects UTF-8/UTF-16/UTF-32 BOMs, rejects binary files via null-byte inspection, and cascades through `utf-8-sig → utf-8 → cp1252 → cp1256 → latin-1`.
 * **Built-in PII detection & redaction:** Scans tabular headers for sensitive columns (`phone`, `mobile`, `email`, `birth`, `dob`, `ssn`, `passport`, `latitude`, `longitude`, `address`, `ip_address`), inspects key/value profile tables (such as `user_profile.csv`), and runs text regex passes for emails, international/local phone numbers, private key blocks, and common API tokens (`sk-`, `ghp_`, `AKIA`, `AIza`, `xox*`). Prints a passive privacy heads-up if PII is found while `--redact` is off.
 * **Fast-path JSON truncation:** When `--json-limit` is active on a multi-megabyte JSON file, `fileMerger` slices the preview directly from disk instead of parsing the entire JSON tree into memory.
@@ -218,7 +226,7 @@ python fileMerger.py -d ./my-project --respect-gitignore --sort size-desc --dry-
 
 ## Sample Output
 
-```markdown
+````markdown
 # Merged Document
 
 ## Directory Tree
@@ -269,7 +277,7 @@ def main() -> None:
 - Files included (this document): 4
 - Duplicate blocks removed: 0
 - Estimated tokens (body): ~1,420
-```
+````
 
 ---
 
