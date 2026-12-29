@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-fileMerger v2.1 — Fault-Tolerant Universal File-to-Markdown Compiler
+fileMerger v2.2 — Fault-Tolerant Universal File-to-Markdown Compiler
 ====================================================================
 Recursively scans a directory, extracts text from code, data, notebook,
 and document files, optionally deduplicates and redacts PII, and compiles
@@ -27,10 +27,12 @@ import shutil
 import sys
 import tempfile
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from itertools import chain, islice
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Iterator, Optional
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 # ---------------------------------------------------------------------------
 # Format & Language Registry
@@ -251,6 +253,8 @@ class MergeConfig:
     output: Path
     csv_limit: int = 50
     csv_tail: int = 0
+    csv_since: Optional[datetime] = None
+    csv_date_cols: list[str] = field(default_factory=list)
     json_limit: int = 50_000
     max_file_mb: float = 25.0
     split_mb: float = 0.0
@@ -726,6 +730,202 @@ def _drop_empty_columns(
 
 
 # ---------------------------------------------------------------------------
+# Date Filtering (--csv-since)
+# ---------------------------------------------------------------------------
+
+# Checked in this order against the last dotted segment of each column name.
+DATE_COL_NAMES: tuple[str, ...] = (
+    "start_time",
+    "day_time",
+    "start_date",
+    "date",
+    "datetime",
+    "date_time",
+    "timestamp",
+    "day",
+    "time",
+    "created_at",
+)
+DATE_COL_SUFFIXES: tuple[str, ...] = ("_date", "_time", "_timestamp", "_at")
+# Bookkeeping, end-of-event, and birthday columns are never picked automatically.
+DATE_COL_IGNORED_PREFIXES: tuple[str, ...] = (
+    "create",
+    "update",
+    "modif",
+    "end_",
+    "birth",
+)
+DATE_SAMPLE_ROWS = 200
+
+_RE_DATE = re.compile(
+    r"(\d{4})([-/.])(\d{1,2})\2(\d{1,2})"
+    r"(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?|$)"
+)
+_RE_COMPACT_DATE = re.compile(r"((?:19|20)\d{2})(\d{2})(\d{2})")
+_RE_EPOCH = re.compile(r"(\d{10}|\d{13})(?:\.0*)?")
+
+
+def parse_date_value(value: object) -> Optional[datetime]:
+    """
+    Parse a year-first date, a datetime object, or a 10/13-digit Unix timestamp.
+
+    UTC offsets are ignored: values are compared exactly as written in the file.
+    Day-first and month-first dates are ambiguous, so they are not recognized.
+    """
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day)
+    if value is None or isinstance(value, bool):
+        return None
+
+    text = str(value).strip()
+    try:
+        match = _RE_DATE.match(text)
+        if match:
+            year, _, month, day, hour, minute, second = match.groups()
+            return datetime(
+                int(year), int(month), int(day),
+                int(hour or 0), int(minute or 0), int(second or 0),
+            )
+        match = _RE_COMPACT_DATE.fullmatch(text)
+        if match:
+            return datetime(*(int(part) for part in match.groups()))
+        match = _RE_EPOCH.fullmatch(text)
+        if match:
+            digits = match.group(1)
+            seconds = int(digits) / (1000 if len(digits) == 13 else 1)
+            return datetime(1970, 1, 1) + timedelta(seconds=seconds)
+    except (ValueError, OverflowError):
+        return None
+    return None
+
+
+def _date_arg(text: str) -> datetime:
+    parsed = parse_date_value(text)
+    if parsed is None:
+        raise argparse.ArgumentTypeError(
+            f"'{text}' is not a valid date; use YYYY-MM-DD or \"YYYY-MM-DD HH:MM\""
+        )
+    return parsed
+
+
+def _short_name(name: str) -> str:
+    return name.split(".")[-1].strip().lower()
+
+
+def find_date_column(
+    names: list[str], sample: list[list[object]], patterns: list[str]
+) -> Optional[int]:
+    """Return the index of the best date column, or None if no column qualifies."""
+    shorts = [_short_name(n) for n in names]
+    candidates: list[int] = []
+    for pat in (p.lower() for p in patterns):
+        candidates += [
+            i
+            for i, n in enumerate(names)
+            if fnmatch.fnmatch(n.strip().lower(), pat) or fnmatch.fnmatch(shorts[i], pat)
+        ]
+    for known in DATE_COL_NAMES:
+        candidates += [i for i, short in enumerate(shorts) if short == known]
+    candidates += [
+        i
+        for i, short in enumerate(shorts)
+        if short.endswith(DATE_COL_SUFFIXES)
+        and not short.startswith(DATE_COL_IGNORED_PREFIXES)
+    ]
+
+    for idx in dict.fromkeys(candidates):
+        values = [
+            row[idx]
+            for row in sample
+            if idx < len(row) and row[idx] is not None and str(row[idx]).strip()
+        ]
+        parsed = sum(parse_date_value(v) is not None for v in values)
+        if values and parsed >= 0.8 * len(values):
+            return idx
+    return None
+
+
+class DateFilter:
+    """Streams rows dated on or after `since`. Rows without a readable date are kept."""
+
+    def __init__(self, since: datetime, patterns: list[str]) -> None:
+        self.since = since
+        self.patterns = patterns
+        self.column: Optional[str] = None
+        self.total = 0
+        self.kept = 0
+        self.undated = 0
+
+    def _keep(self, value: object) -> bool:
+        self.total += 1
+        parsed = parse_date_value(value)
+        if parsed is not None and parsed < self.since:
+            return False
+        self.undated += parsed is None
+        self.kept += 1
+        return True
+
+    def rows(
+        self, headers: list[str], rows: Iterable[list[object]]
+    ) -> Iterator[list[object]]:
+        stream = iter(rows)
+        sample = list(islice(stream, DATE_SAMPLE_ROWS))
+        idx = find_date_column(headers, sample, self.patterns)
+        if idx is not None:
+            self.column = headers[idx]
+        for row in chain(sample, stream):
+            if idx is None or self._keep(row[idx] if idx < len(row) else None):
+                yield row
+
+    def json_lines(self, lines: Iterable[str]) -> Iterator[str]:
+        def _load(line: str) -> dict:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                return {}
+            return obj if isinstance(obj, dict) else {}
+
+        stream = iter(lines)
+        sample = list(islice(stream, DATE_SAMPLE_ROWS))
+        records = [_load(line) for line in sample]
+        keys = list(dict.fromkeys(k for rec in records for k in rec))
+        idx = find_date_column(
+            keys, [[rec.get(k) for k in keys] for rec in records], self.patterns
+        )
+        if idx is not None:
+            self.column = keys[idx]
+        for line in chain(sample, stream):
+            if self.column is None or self._keep(_load(line).get(self.column)):
+                yield line
+
+    @property
+    def nothing_new(self) -> bool:
+        return self.column is not None and self.total > 0 and self.kept == 0
+
+    @property
+    def label(self) -> str:
+        fmt = "%Y-%m-%d" if self.since.time() == datetime.min.time() else "%Y-%m-%d %H:%M:%S"
+        return self.since.strftime(fmt)
+
+    def note(self) -> str:
+        if self.column is None:
+            return "*No date column found: --csv-since was not applied.*"
+        text = (
+            f"*Rows since {self.label} (by `{self.column}`): "
+            f"{self.kept:,} of {self.total:,}"
+        )
+        if self.undated:
+            text += f", including {self.undated:,} without a readable date"
+        return text + ".*"
+
+
+def make_date_filter(cfg: MergeConfig) -> Optional[DateFilter]:
+    return DateFilter(cfg.csv_since, cfg.csv_date_cols) if cfg.csv_since else None
+
+
+# ---------------------------------------------------------------------------
 # Per-Format Extractors
 # ---------------------------------------------------------------------------
 
@@ -810,14 +1010,16 @@ def extract_jsonl(
 
     truncated = False
     total_records = 0
+    date_filter = make_date_filter(cfg)
+
+    def _lines(fh: Iterable[str]) -> Iterable[str]:
+        lines = (stripped for stripped in map(str.strip, fh) if stripped)
+        return date_filter.json_lines(lines) if date_filter else lines
 
     if cfg.csv_tail > 0:
         tail_buf: deque[str] = deque(maxlen=cfg.csv_tail)
         with open(path, "r", encoding=enc, errors="replace") as fh:
-            for raw_line in fh:
-                line = raw_line.strip()
-                if not line:
-                    continue
+            for line in _lines(fh):
                 tail_buf.append(line)
                 total_records += 1
         lines_out = list(tail_buf)
@@ -837,10 +1039,7 @@ def extract_jsonl(
         total_chars = 0
         row_limit = cfg.csv_limit
         with open(path, "r", encoding=enc, errors="replace") as fh:
-            for raw_line in fh:
-                line = raw_line.strip()
-                if not line:
-                    continue
+            for line in _lines(fh):
                 if row_limit > 0 and len(lines_out) >= row_limit:
                     truncated = True
                     break
@@ -851,7 +1050,9 @@ def extract_jsonl(
                 total_chars += len(line) + 1
 
     if not lines_out:
-        return ExtractResult(status="empty")
+        nothing_new = date_filter is not None and date_filter.nothing_new
+        note = f"nothing since {date_filter.label}" if nothing_new else ""
+        return ExtractResult(status="empty", note=note)
 
     body = "\n".join(lines_out)
     if dedup is not None and not dedup.is_new(body):
@@ -866,6 +1067,8 @@ def extract_jsonl(
             )
         else:
             block += f"\n\n*JSONL truncated after {len(lines_out):,} records.*"
+    if date_filter and (cfg.csv_tail > 0 or not truncated or date_filter.column is None):
+        block += f"\n\n{date_filter.note()}"
 
     return ExtractResult(content=block, status="ok", truncated=truncated)
 
@@ -900,6 +1103,7 @@ def extract_csv(
     - Handles Excel `sep=` directives and 1-line metadata preambles (e.g. Samsung Health)
     - Automatically strips trailing-comma empty fields and normalizes ragged rows
     - Constant-memory streaming for both head (`--csv-limit`) and tail (`--csv-tail`)
+    - Date filtering via `--csv-since`, applied before any row limit
     - Supports `--drop-cols-glob`, `--drop-empty-cols`, and PII column/KV redaction
     """
     enc = detect_encoding(path)
@@ -912,6 +1116,7 @@ def extract_csv(
     notes: list[str] = []
     truncated = False
     total_data_rows = 0
+    date_filter = make_date_filter(cfg)
 
     try:
         with open(path, "r", encoding=enc, errors="replace", newline="") as fh:
@@ -954,38 +1159,41 @@ def extract_csv(
                 headers = [c.strip() for c in probe[0]]
                 seed_rows = probe[1:]
 
-            # Stream remaining rows according to --csv-tail or --csv-limit
+            row_stream: Iterable[list[str]] = chain(
+                seed_rows,
+                (row for row in reader if any(cell.strip() for cell in row)),
+            )
+            if date_filter:
+                row_stream = date_filter.rows(headers, row_stream)
+
+            # Stream rows according to --csv-tail or --csv-limit
             if cfg.csv_tail > 0:
                 tail_buf: deque[list[str]] = deque(maxlen=cfg.csv_tail)
-                for r in seed_rows:
-                    tail_buf.append(r)
-                    total_data_rows += 1
-                for row in reader:
-                    if not any(cell.strip() for cell in row):
-                        continue
+                for row in row_stream:
                     tail_buf.append(row)
                     total_data_rows += 1
                 data_rows = list(tail_buf)
                 truncated = total_data_rows > cfg.csv_tail
             elif cfg.csv_limit > 0:
-                data_rows = list(seed_rows[: cfg.csv_limit])
-                truncated = len(seed_rows) > cfg.csv_limit
-                if not truncated:
-                    for row in reader:
-                        if not any(cell.strip() for cell in row):
-                            continue
-                        if len(data_rows) < cfg.csv_limit:
-                            data_rows.append(row)
-                        else:
-                            truncated = True
-                            break
+                data_rows = []
+                for row in row_stream:
+                    if len(data_rows) >= cfg.csv_limit:
+                        truncated = True
+                        break
+                    data_rows.append(row)
             else:
-                data_rows = list(seed_rows)
-                for row in reader:
-                    if any(cell.strip() for cell in row):
-                        data_rows.append(row)
+                data_rows = list(row_stream)
     except csv.Error as exc:
         return ExtractResult(status="error", note=f"Could not read CSV: {exc}")
+
+    if date_filter:
+        if date_filter.nothing_new:
+            return ExtractResult(
+                status="empty", note=f"nothing since {date_filter.label}"
+            )
+        # Row counts are only complete when the whole file was read
+        if cfg.csv_tail > 0 or not truncated or date_filter.column is None:
+            notes.append(date_filter.note())
 
     # Strip consistent trailing empty field caused by trailing commas
     h_len = len(headers)
@@ -1070,6 +1278,7 @@ def extract_xlsx(
 
     parts: list[str] = []
     any_truncated = False
+    empty_note = ""
     total_redactions = 0
     total_hits: dict[str, int] = {}
 
@@ -1081,7 +1290,6 @@ def extract_xlsx(
     try:
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
-            headers: list[str] = []
             sheet_truncated = False
             total_sheet_rows = 0
             tail_buf: deque[list[object]] = deque(
@@ -1089,17 +1297,22 @@ def extract_xlsx(
             )
             rows_list: list[list[object]] = []
 
-            for raw_row in ws.iter_rows(values_only=True):
-                if not any(cell is not None and str(cell).strip() != "" for cell in raw_row):
-                    continue
-                if not headers:
-                    headers = [
-                        f"col_{i + 1}" if (c is None or str(c).strip() == "") else str(c).strip()
-                        for i, c in enumerate(raw_row)
-                    ]
-                    continue
+            date_filter = make_date_filter(cfg)
 
-                row_list = list(raw_row)
+            sheet_rows: Iterable[list[object]] = (
+                list(raw_row)
+                for raw_row in ws.iter_rows(values_only=True)
+                if any(cell is not None and str(cell).strip() != "" for cell in raw_row)
+            )
+            sheet_rows = iter(sheet_rows)
+            headers = [
+                f"col_{i + 1}" if (c is None or str(c).strip() == "") else str(c).strip()
+                for i, c in enumerate(next(sheet_rows, []))
+            ]
+            if date_filter:
+                sheet_rows = date_filter.rows(headers, sheet_rows)
+
+            for row_list in sheet_rows:
                 if len(row_list) < len(headers):
                     row_list.extend([""] * (len(headers) - len(row_list)))
                 elif len(row_list) > len(headers):
@@ -1121,6 +1334,9 @@ def extract_xlsx(
                     rows_list.append(row_list)
 
             if not headers:
+                continue
+            if date_filter and date_filter.nothing_new:
+                empty_note = f"nothing since {date_filter.label}"
                 continue
 
             if cfg.csv_tail > 0:
@@ -1169,6 +1385,10 @@ def extract_xlsx(
                             f"\n\n*Showing first {len(rows):,} rows "
                             f"in sheet '{sheet_name}' (truncated).*"
                         )
+                if date_filter and (
+                    cfg.csv_tail > 0 or not sheet_truncated or date_filter.column is None
+                ):
+                    section += f"\n\n{date_filter.note()}"
                 parts.append(section)
     except Exception as exc:
         return ExtractResult(status="error", note=f"Error reading workbook: {exc}")
@@ -1176,7 +1396,7 @@ def extract_xlsx(
         wb.close()
 
     if not parts:
-        return ExtractResult(status="empty")
+        return ExtractResult(status="empty", note=empty_note)
 
     return ExtractResult(
         content="\n\n".join(parts),
@@ -1808,9 +2028,9 @@ Examples:
   # Merge current project into merged.md
   python fileMerger.py
 
-  # Clean, PII-redacted export of recent time-series CSVs (newest rows, compact, small files first)
+  # Clean, PII-redacted export of time-series CSVs, keeping only rows since a date
   python fileMerger.py -d "./export" -o health.md --exclude jsons --drop-empty-cols \\
-    --drop-cols-glob "*uuid*" "*pkg_name*" "*extra_data*" --csv-tail 365 \\
+    --drop-cols-glob "*uuid*" "*pkg_name*" "*extra_data*" --csv-since 2026-12-30 \\
     --table-format csv --sort size-asc --redact --no-dedup
 
   # Audit largest files before merging
@@ -1849,12 +2069,23 @@ Examples:
 
     limit_grp = parser.add_argument_group("Size & Truncation Controls")
     limit_grp.add_argument(
-        "--csv-limit", type=int, default=50, metavar="N",
-        help="Max leading rows per CSV/TSV/XLSX/JSONL file; 0 = unlimited (default: 50)",
+        "--csv-limit", type=int, default=None, metavar="N",
+        help="Max leading rows per CSV/TSV/XLSX/JSONL file; 0 = unlimited "
+        "(default: 50, or unlimited with --csv-since)",
     )
     limit_grp.add_argument(
         "--csv-tail", type=int, default=0, metavar="N",
-        help="Keep only the last N rows per CSV/TSV/XLSX/JSONL file (overrides --csv-limit)",
+        help="Keep only the last N rows per CSV/TSV/XLSX/JSONL file, in file order "
+        "(overrides --csv-limit)",
+    )
+    limit_grp.add_argument(
+        "--csv-since", type=_date_arg, default=None, metavar="DATE",
+        help="Keep only CSV/TSV/XLSX/JSONL rows dated on or after DATE (YYYY-MM-DD or "
+        "\"YYYY-MM-DD HH:MM\"), in any row order; the date column is auto-detected",
+    )
+    limit_grp.add_argument(
+        "--csv-date-col", nargs="+", default=[], metavar="PAT",
+        help="Column name(s) or glob(s) to try first as the date column for --csv-since",
     )
     limit_grp.add_argument(
         "--json-limit", type=int, default=50_000, metavar="N",
@@ -1958,6 +2189,11 @@ def main() -> None:
     if args.verbose and args.quiet:
         parser.error("--verbose and --quiet are mutually exclusive")
 
+    if args.csv_date_col and args.csv_since is None:
+        parser.error("--csv-date-col requires --csv-since")
+    if args.csv_limit is None:
+        args.csv_limit = 0 if args.csv_since else 50
+
     root = Path(args.directory).resolve()
     if not root.is_dir():
         print(f"Error: '{root}' is not a directory.", file=sys.stderr)
@@ -1968,6 +2204,8 @@ def main() -> None:
         output=Path(args.output).resolve(),
         csv_limit=max(0, args.csv_limit),
         csv_tail=max(0, args.csv_tail),
+        csv_since=args.csv_since,
+        csv_date_cols=list(args.csv_date_col),
         json_limit=max(0, args.json_limit),
         max_file_mb=max(0.0, args.max_file_mb),
         split_mb=max(0.0, args.split_mb),
@@ -2052,7 +2290,7 @@ def main() -> None:
         elif result.status in ("empty", "duplicate"):
             stats.empty_or_dup += 1
             if cfg.verbose:
-                print(f"     ({result.status} — skipped)")
+                print(f"     ({result.note or result.status} — skipped)")
         elif result.status == "skipped_size":
             stats.skipped_size += 1
             stats.errors.append((rel_posix, result.note))
@@ -2114,7 +2352,7 @@ def main() -> None:
         if total_bytes > 1 * 1024 * 1024 and cfg.split_mb == 0:
             print(
                 "\nHeads-up: output exceeds 1 MB (~250k+ tokens), which may be silently "
-                "truncated by web LLM uploads.\nConsider --csv-tail, --drop-cols-glob, "
+                "truncated by web LLM uploads.\nConsider --csv-since, --csv-tail, --drop-cols-glob, "
                 "--sort size-asc, or --split-mb 1."
             )
 
